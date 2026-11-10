@@ -42,8 +42,14 @@ SINE_AMOUNT = 0.02
 HERO_SMOOTH = 7
 HERO_WIDTH = 3
 
-# (hue start, hue end) per sensor: sensor 1 pink->blue, sensor 2 cyan->green
-HUE_RANGES = [(0.95, 0.62), (0.52, 0.20)]
+# smoothing of finger on/off transitions
+SETTLE_S = 0.6          # ignore this long after a finger lands (touch-down transient)
+FADE_IN = 3.0           # how fast the pulse fades in (bigger = faster)
+FADE_OUT = 2.0          # how fast it fades out when the finger lifts
+
+# colors: both sensors use the original pink -> purple -> blue -> cyan -> green gradient.
+# True = sensor 2's runs backwards (green -> pink) so the two lines stay distinguishable.
+MIRROR_SECOND_PALETTE = True
 
 
 # --------------------------------------------------------- sample collection
@@ -57,6 +63,7 @@ class SampleBuffer:
         self.v = collections.deque()
         self.rejected = 0
         self.reject_times = collections.deque(maxlen=400)
+        self.fresh_t = 0.0   # when the current finger contact began
 
     def push(self, value, t=None):
         t = time.monotonic() if t is None else t
@@ -71,6 +78,8 @@ class SampleBuffer:
             if self.t and t - self.t[-1] > 0.5:
                 self.t.clear()      # finger was off for a while: start fresh
                 self.v.clear()
+            if not self.t:
+                self.fresh_t = t    # a new contact starts here
             self.t.append(t)
             self.v.append(value)
             cutoff = t - WINDOW_S
@@ -88,7 +97,12 @@ class SampleBuffer:
             while self.t and self.t[0] < cutoff:   # age out even if nothing new arrives
                 self.t.popleft()
                 self.v.popleft()
-            return np.array(self.t), np.array(self.v, dtype=float)
+            ts = np.array(self.t)
+            vs = np.array(self.v, dtype=float)
+        if len(ts):
+            keep = ts >= self.fresh_t + SETTLE_S   # skip the messy moment the finger lands
+            ts, vs = ts[keep], vs[keep]
+        return ts, vs
 
 
 def serial_worker(port, baud, bufs, stop):
@@ -159,7 +173,7 @@ class Analyzer:
     def update(self, ts, vs, now, dt):
         self.energy *= math.exp(-dt / 0.35)
         self.has_signal = False
-        if len(vs) < 100 or ts[-1] - ts[0] < 2.0 or now - ts[-1] > 0.5:
+        if len(vs) < 100 or ts[-1] - ts[0] < 1.5 or now - ts[-1] > 0.5:
             self._lost()
             return None
 
@@ -212,27 +226,32 @@ class Analyzer:
 
 
 # ------------------------------------------------------------------ channel
-def make_palette(n, hue_start, hue_end):
+def make_palette(n, reverse=False):
+    """pink -> purple -> blue -> cyan -> green, left to right (backwards if reverse)."""
     cols = []
     for j in range(n):
         x = j / (n - 1)
-        hue = (hue_start + (hue_end - hue_start) * x) % 1.0
-        cols.append(colorsys.hsv_to_rgb(hue, 0.75, 1.0))
+        if reverse:
+            x = 1 - x
+        h = 0.92 - 0.54 * x
+        cols.append(colorsys.hsv_to_rgb(h, 0.75, 1.0))
     return np.array(cols) * 255
 
 
 class Channel:
     """Everything for one sensor: its buffer, analyzer, colors and latest data."""
 
-    def __init__(self, name, hue_range, finger_min, invert, variant):
+    def __init__(self, name, reverse, finger_min, invert, variant):
         self.name = name
         self.variant = variant
         self.buf = SampleBuffer(finger_min)
         self.analyzer = Analyzer(invert)
-        self.palette = make_palette(N_POINTS, *hue_range)
+        self.palette = make_palette(N_POINTS, reverse)
         self.ts = np.array([])
         self.vs = np.array([])
-        self.analysis = None
+        self.analysis = None   # live result, None when there is no usable signal
+        self.shown = None      # last good result, kept so the line can fade out smoothly
+        self.presence = 0.0    # 0..1, eases toward 1 with a finger and toward 0 without
 
 
 # ---------------------------------------------------------------- rendering
@@ -242,17 +261,21 @@ def draw_channel(canvas, t_now, ch, cy, bh):
     xs = np.linspace(0, 1, N_POINTS)
     px = xs * w
     env = np.sin(np.pi * xs) ** 0.4          # taper toward the edges
-    analysis, palette, energy = ch.analysis, ch.palette, ch.analyzer.energy
+    analysis, palette, energy = ch.shown, ch.palette, ch.analyzer.energy
 
     def signal_at(delay_s, k):
-        """This sensor's pulse (-0.5..0.5) across the screen, delayed and smoothed."""
-        if analysis is None:
+        """This sensor's pulse (-0.5..0.5) across the screen, delayed and smoothed.
+        Scaled by ch.presence so it fades in/out instead of snapping."""
+        if analysis is None or ch.presence < 0.003:
             return np.zeros(N_POINTS)
         ts, norm = analysis
+        # once samples stop arriving, let the held edge value drift back to the middle
+        age = max(0.0, t_now - ts[-1])
+        right = 0.5 + (norm[-1] - 0.5) * math.exp(-age / 0.4)
         times = t_now - VIEW_S + xs * VIEW_S - delay_s
-        sig = np.interp(times, ts, norm, left=0.5, right=norm[-1]) - 0.5
+        sig = np.interp(times, ts, norm, left=0.5, right=right) - 0.5
         sig = np.pad(sig, (k, k), mode="edge")
-        return np.convolve(sig, np.ones(k) / k, mode="same")[k:-k]
+        return np.convolve(sig, np.ones(k) / k, mode="same")[k:-k] * ch.presence
 
     # --- supporting ribbons: dim, delayed, smoothed echoes + decorative sines
     for i in range(N_LINES):
@@ -375,7 +398,8 @@ def main():
     if not args.sim and not args.port:
         ap.error("give --port <serial port> or use --sim")
 
-    channels = [Channel(f"S{i + 1}", HUE_RANGES[i], args.finger_min, args.invert, i)
+    channels = [Channel(f"S{i + 1}", MIRROR_SECOND_PALETTE and i == 1,
+                        args.finger_min, args.invert, i)
                 for i in range(2)]
     bufs = [c.buf for c in channels]
     stop = threading.Event()
@@ -422,6 +446,11 @@ def main():
         for ch in channels:
             ch.ts, ch.vs = ch.buf.snapshot()
             ch.analysis = ch.analyzer.update(ch.ts, ch.vs, now, dt)
+            if ch.analysis is not None:
+                ch.shown = ch.analysis
+            target = 1.0 if ch.analysis is not None else 0.0
+            rate = FADE_IN if target > ch.presence else FADE_OUT
+            ch.presence += (target - ch.presence) * (1 - math.exp(-dt * rate))
 
         render(canvas, now, channels, layout)
         screen.fill((0, 0, 0))
